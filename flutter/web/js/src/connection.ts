@@ -1,7 +1,7 @@
 import Websock from "./websock";
 import * as message from "./message.js";
 import * as rendezvous from "./rendezvous.js";
-import { loadVp9 } from "./codec";
+import { closeFFmpeg, decodeVideoFrame, loadFFmpeg } from "./ffmpeg_worker_decoder";
 import * as sha256 from "fast-sha256";
 import * as globals from "./globals";
 import { decompress, mapKey, sleep } from "./common";
@@ -68,7 +68,6 @@ export default class Connection {
   _draw: DrawCallback;
   _peerInfo: message.PeerInfo | undefined;
   _firstFrame: Boolean | undefined;
-  _videoDecoder: any;
   _password: Uint8Array | undefined;
   _options: any;
   _videoTestSpeed: number[];
@@ -79,6 +78,8 @@ export default class Connection {
   _lastChangeDisplay: any;
   _pendingSyncPeerInfo: message.PeerInfo | undefined;
   _pendingSyncFrames: number;
+  _videoQueue: message.VideoFrame[];
+  _decodingVideo: boolean;
   //_cursors: { [name: number]: any };
 
   constructor() {
@@ -94,6 +95,8 @@ export default class Connection {
     this._lastChangeDisplay = undefined;
     this._pendingSyncPeerInfo = undefined;
     this._pendingSyncFrames = 0;
+    this._videoQueue = [];
+    this._decodingVideo = false;
     //this._cursors = {};
   }
 
@@ -129,7 +132,7 @@ export default class Connection {
         this._msgs.splice(0, 1);
       }
     }, 1);
-    this.loadVideoDecoder();
+    await this.loadVideoDecoder();
     const uri = getDefaultUri();
     const ws = new Websock(uri, true);
     this._ws = ws;
@@ -295,7 +298,6 @@ export default class Connection {
         this.login();
       } else if (msg?.test_delay) {
         const test_delay = msg?.test_delay;
-        console.log("test delay: " + test_delay.last_delay + " ms, target bitrate: " + test_delay.target_bitrate + " kbps, from_client: " + test_delay.from_client);
         if (!test_delay.from_client) {
           globals.pushEvent("update_quality_status", {
             delay: `${test_delay.last_delay}`,
@@ -391,7 +393,7 @@ export default class Connection {
     this._msgs = [];
     clearInterval(this._interval);
     this._ws?.close();
-    this._videoDecoder?.close();
+    closeFFmpeg();
   }
 
   refresh() {
@@ -538,41 +540,110 @@ export default class Connection {
   }
 
   handleVideoFrame(vf: message.VideoFrame) {
+    this._videoQueue.push(vf);
+    if (!this._decodingVideo) {
+      this.processVideoQueue();
+    }
     if (!this._firstFrame) {
       this.msgbox("", "", "");
       this._firstFrame = true;
     }
-    if (vf.vp9s) {
-      const dec = this._videoDecoder;
-      var tm = new Date().getTime();
-      var i = 0;
-      const n = vf.vp9s?.frames.length;
-      console.log(`decoding ${n} frames of vp9, display ${vf.display}`);
+  }
 
-      vf.vp9s.frames.forEach((f) => {
-        dec.processFrame(f.data.slice(0).buffer, (ok: any) => {
-          i++;
-          if (i == n) this.sendVideoReceived();
-          if (ok && dec.frameBuffer && n == i) {
-            const frameWidth = dec.frameBuffer?.format?.displayWidth || 0;
-            const frameHeight = dec.frameBuffer?.format?.displayHeight || 0;
-            if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
-              console.log(`drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`);
-              return;
-            }
-            this.draw(dec.frameBuffer);
-            this._frameCount["0"] = (this._frameCount["0"] || 0) + n;
-            this.updateQualityStatus(vf, dec.frameBuffer);
-            if (this._pendingSyncFrames > 0) {
-              this._pendingSyncFrames -= 1;
-              if (this._pendingSyncFrames <= 0) {
-                this.flushPendingSyncPeerInfo();
-              }
-            }
-            this.calcVideoDecoderSpeed(new Date().getTime() - tm);
+  async processVideoQueue() {
+    this._decodingVideo = true;
+    try {
+      while (this._videoQueue.length > 0) {
+        const frame = this._videoQueue.shift();
+        if (frame) {
+          await this.handleOneVideoFrame(frame);
+        }
+      }
+    } catch (e) {
+      console.error("deal video queue failed", e);
+    }
+    this._decodingVideo = false;
+  }
+
+  getCodecFormat(vf: message.VideoFrame): string | undefined {
+    if (vf.vp8s) return "VP8";
+    if (vf.vp9s) return "VP9";
+    if (vf.av1s) return "AV1";
+    if (vf.h264s) return "H264";
+    if (vf.h265s) return "H265";
+    return undefined;
+  }
+
+  async handleOneVideoFrame(vf: message.VideoFrame) {
+    const handleStartAt = new Date().getTime();
+    const codecFormat = this.getCodecFormat(vf);
+    if (!codecFormat) {
+      console.log("unknown codec");
+      return;
+    }
+    const startAt = new Date().getTime();
+    const encodedFrames =
+      vf.vp8s || vf.vp9s || vf.av1s || vf.h264s || vf.h265s;
+    if (!encodedFrames) {
+      console.log(`codec ${codecFormat} has no encoded frames`);
+      return;
+    }
+    const n = encodedFrames.frames.length;
+    this._frameCount[String(vf.display)] = (this._frameCount[String(vf.display)] || 0) + n;
+    this.sendVideoReceived();
+    try {
+      for (let index = 0; index < n; index++) {
+        const frame = encodedFrames.frames[index];
+        const decodeStartAt = new Date().getTime();
+        const decoded: any = await decodeVideoFrame(
+          codecFormat,
+          frame.data.slice(0).buffer,
+          frame.key,
+          frame.pts
+        );
+        // console.log(
+        //   `handleOneVideoFrame decode: codec=${codecFormat}, display=${vf.display}, index=${index + 1}/${n}, elapsed=${new Date().getTime() - decodeStartAt} ms`
+        // );
+        if (decoded?.data && index === n - 1) {
+          const frameWidth =
+            decoded.data?.displayWidth ||
+            decoded.data?.width ||
+            decoded.data?.format?.displayWidth ||
+            0;
+          const frameHeight =
+            decoded.data?.displayHeight ||
+            decoded.data?.height ||
+            decoded.data?.format?.displayHeight ||
+            0;
+          if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
+            console.log(
+              `drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`
+            );
+            continue;
           }
-        });
-      });
+          const drawStartAt = new Date().getTime();
+          this.draw(decoded.data);
+          // console.log(
+          //   `handleOneVideoFrame draw: codec=${codecFormat}, display=${vf.display}, frame=${frameWidth}x${frameHeight}, elapsed=${new Date().getTime() - drawStartAt} ms`
+          // );
+          this.updateQualityStatus(vf, decoded.data);
+          if (this._pendingSyncFrames > 0) {
+            this._pendingSyncFrames -= 1;
+            if (this._pendingSyncFrames <= 0) {
+              this.flushPendingSyncPeerInfo();
+            }
+          }
+          this.calcVideoDecoderSpeed(new Date().getTime() - startAt);
+        }
+      }
+      // console.log(
+      //   `handleOneVideoFrame total: codec=${codecFormat}, display=${vf.display}, frames=${n}, elapsed=${new Date().getTime() - handleStartAt} ms`
+      // );
+    } catch (e: any) {
+      console.error("decode error:", e, e?.message, e?.stack);
+      // console.log(
+      //   `handleOneVideoFrame failed: codec=${codecFormat}, display=${vf.display}, frames=${n}, elapsed=${new Date().getTime() - handleStartAt} ms`
+      // );
     }
   }
 
@@ -606,7 +677,7 @@ export default class Connection {
 
   updateQualityStatus(vf?: message.VideoFrame, frameBuffer?: any) {
     const payload: Record<string, string> = {};
-    const codecFormat = vf?.vp9s ? "VP9" : undefined;
+    const codecFormat = vf ? this.getCodecFormat(vf) : undefined;
     if (codecFormat && codecFormat !== this._codecFormat) {
       this._codecFormat = codecFormat;
       payload.codec_format = codecFormat;
@@ -624,7 +695,7 @@ export default class Connection {
       this._updateTs = now;
       const recv = this._ws?.getRecvDataCount() || 0;
       this._ws?.resetRecvDataCount();
-      const speed = `${((8 * recv) / 1024 / elapsed * 1000).toFixed(2)} kb/s`;
+      const speed = `${((8 * recv) / 1024 / elapsed * 1000).toFixed(2)} kbps`;
       const fps: { [key: string]: number } = {};
       for (const key in this._frameCount) {
         if (Object.prototype.hasOwnProperty.call(this._frameCount, key)) {
@@ -632,12 +703,12 @@ export default class Connection {
         }
       }
       this._frameCount = {};
-      const fpsText = Object.keys(fps).length
-        ? Object.entries(fps)
-            .map(([display, value]) => `display ${display}: ${value} fps`)
-            .join(", ")
-        : "no frames";
-      console.log(`[quality] speed=${speed}, ${fpsText}`);
+      // const fpsText = Object.keys(fps).length
+      //   ? Object.entries(fps)
+      //       .map(([display, value]) => `display ${display}: ${value} fps`)
+      //       .join(", ")
+      //   : "no frames";
+      // console.debug(`[quality] speed=${speed}, ${fpsText}`);
       payload.speed = speed;
       payload.fps = JSON.stringify(fps);
     }
@@ -980,13 +1051,27 @@ export default class Connection {
     }
   }
 
-  loadVideoDecoder() {
-    this._videoDecoder?.close();
-    loadVp9((decoder: any) => {
-      this._videoDecoder = decoder;
-      console.log("vp9 loaded");
-      console.log(decoder);
-    });
+  applyLowBitratePreset() {
+    this.setCustomImageQuality(30);
+    this.setCustomFps(10, true);
+    console.log("apply low bitrate preset: image_quality=custom, custom_image_quality=30, custom-fps=10");
+  }
+
+  isLowBitratePreset() {
+    return (
+      this.getImageQuality() === "custom" &&
+      this.getOption("custom_image_quality") === "30" &&
+      this.getOption("custom-fps") === "10"
+    );
+  }
+
+  async loadVideoDecoder() {
+    closeFFmpeg();
+    const ok = await loadFFmpeg();
+    if (!ok) {
+      throw new Error("Failed to load FFmpeg decoder");
+    }
+    console.log("ffmpeg decoder loaded");
   }
 }
 

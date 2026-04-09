@@ -2,7 +2,6 @@ import Connection from "./connection";
 import _sodium from "libsodium-wrappers";
 import { CursorData } from "./message";
 import * as message from "./message";
-import { loadVp9 } from "./codec";
 import { checkIfRetry, version, LANGS } from "./gen_js_from_hbb";
 import { initZstd, translate } from "./common";
 import PCMPlayer from "pcm-player";
@@ -90,11 +89,24 @@ if (YUVCanvas.WebGLFrameSink.isAvailable()) {
 let testSpeed = [0, 0];
 
 export function draw(frame) {
+  if (frame?.rgba) {
+    const tm0 = new Date().getTime();
+    onRgba(0, frame.rgba, frame.width, frame.height);
+
+    const totalElapsed = new Date().getTime() - tm0;
+    testSpeed[1] += totalElapsed;
+    testSpeed[0] += 1;
+    if (testSpeed[0] > 30) {
+      console.log("draw video frame speed: " + parseInt("" + testSpeed[1] / testSpeed[0]));
+      testSpeed = [0, 0];
+    }
+    return;
+  }
   if (yuvWorker) {
     // frame's (y/u/v).bytes already detached, can not transferrable any more.
     yuvWorker.postMessage(frame);
   } else {
-    var tm0 = new Date().getTime();
+    const tm0 = new Date().getTime();
     const frameWidth = frame?.format?.displayWidth || 0;
     const frameHeight = frame?.format?.displayHeight || 0;
     if (
@@ -104,7 +116,9 @@ export function draw(frame) {
     ) {
       resetWebGlRenderer(frameWidth, frameHeight);
     }
+    const drawFrameStart = new Date().getTime();
     yuvCanvas.drawFrame(frame);
+    const drawFrameElapsed = new Date().getTime() - drawFrameStart;
     var width = canvas.width;
     var height = canvas.height;
     var size = width * height * 4;
@@ -113,19 +127,29 @@ export function draw(frame) {
       flipPixels = new Uint8Array(size);
       oldSize = size;
     }
+    const readPixelsStart = new Date().getTime();
     gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
+    const readPixelsElapsed = new Date().getTime() - readPixelsStart;
+    const flipPixelsStart = new Date().getTime();
     const row = width * 4;
     const end = (height - 1) * row;
     for (let i = 0; i < size; i += row) {
       flipPixels.set(pixels.subarray(i, i + row), end - i);
     }
+    const flipPixelsElapsed = new Date().getTime() - flipPixelsStart;
+    const onRgbaStart = new Date().getTime();
     onRgba(0, flipPixels);
-    testSpeed[1] += new Date().getTime() - tm0;
+    const onRgbaElapsed = new Date().getTime() - onRgbaStart;
+    const totalElapsed = new Date().getTime() - tm0;
+    testSpeed[1] += totalElapsed;
     testSpeed[0] += 1;
     if (testSpeed[0] > 30) {
       console.log('gl: ' + parseInt('' + testSpeed[1] / testSpeed[0]));
       testSpeed = [0, 0];
     }
+    console.log(
+      `draw breakdown: total=${totalElapsed} ms, drawFrame=${drawFrameElapsed} ms, readPixels=${readPixelsElapsed} ms, flipPixels=${flipPixelsElapsed} ms, onRgba=${onRgbaElapsed} ms, frame=${width}x${height}`
+    );
   }
   /*
   var testCanvas = document.getElementById("test-yuv-decoder-canvas");
@@ -750,6 +774,9 @@ window.setByName = (name, value) => {
       value = typeof value === 'string' ? safeJsonParse(value, { fps: value }) : value;
       curConn?.setCustomFps(value?.fps ?? value, true);
       break;
+    case 'low_bitrate_preset':
+      curConn?.applyLowBitratePreset();
+      break;
     case 'lock_screen':
       curConn?.lockScreen();
       break;
@@ -1096,6 +1123,8 @@ function _getByName(name, arg) {
       return curConn?.getOption('custom_image_quality') ?? getUserDefaultOption('custom_image_quality');
     case 'custom-fps':
       return curConn?.getOption('custom-fps') ?? getUserDefaultOption('custom-fps');
+    case 'low_bitrate_preset':
+      return curConn?.isLowBitratePreset() ? 'true' : '';
     case 'translate':
       arg = JSON.parse(arg);
       return translate(arg.locale, arg.text);
@@ -1201,7 +1230,6 @@ window.init = async () => {
   opusWorker.onmessage = (e) => {
     pcmPlayer.feed(e.data);
   }
-  loadVp9(() => { });
   await initZstd();
   if (typeof onInitFinished === 'function') {
     onInitFinished();
