@@ -72,6 +72,10 @@ export default class Connection {
   _password: Uint8Array | undefined;
   _options: any;
   _videoTestSpeed: number[];
+  _frameCount: { [key: string]: number };
+  _updateTs: number;
+  _codecFormat: string | undefined;
+  _chroma: string | undefined;
   _lastChangeDisplay: any;
   _pendingSyncPeerInfo: message.PeerInfo | undefined;
   _pendingSyncFrames: number;
@@ -83,6 +87,10 @@ export default class Connection {
     this._msgs = [];
     this._id = "";
     this._videoTestSpeed = [0, 0];
+    this._frameCount = {};
+    this._updateTs = new Date().getTime();
+    this._codecFormat = undefined;
+    this._chroma = undefined;
     this._lastChangeDisplay = undefined;
     this._pendingSyncPeerInfo = undefined;
     this._pendingSyncFrames = 0;
@@ -287,8 +295,12 @@ export default class Connection {
         this.login();
       } else if (msg?.test_delay) {
         const test_delay = msg?.test_delay;
-        console.log(test_delay);
+        console.log("test delay: " + test_delay.last_delay + " ms, target bitrate: " + test_delay.target_bitrate + " kbps, from_client: " + test_delay.from_client);
         if (!test_delay.from_client) {
+          globals.pushEvent("update_quality_status", {
+            delay: `${test_delay.last_delay}`,
+            target_bitrate: `${test_delay.target_bitrate}`,
+          });
           this._ws?.sendMessage({ test_delay });
         }
       } else if (msg?.login_response) {
@@ -477,6 +489,25 @@ export default class Connection {
     if (q != undefined) {
       msg.image_quality = q;
       n += 1;
+    } else if (this.getImageQuality() === "custom") {
+      let quality = 50;
+      const storedQuality = this.getOption("custom_image_quality");
+      if (storedQuality) {
+        try {
+          quality = parseInt(storedQuality, 10) || quality;
+        } catch (_) {}
+      }
+      msg.custom_image_quality = quality << 8;
+      n += 1;
+      const storedFps = this.getOption("custom-fps");
+      if (storedFps) {
+        try {
+          msg.custom_fps = parseInt(storedFps, 10) || 0;
+          if (msg.custom_fps > 0) {
+            n += 1;
+          }
+        } catch (_) {}
+      }
     }
     if (this._options["show-remote-cursor"]) {
       msg.show_remote_cursor = yes;
@@ -516,6 +547,8 @@ export default class Connection {
       var tm = new Date().getTime();
       var i = 0;
       const n = vf.vp9s?.frames.length;
+      console.log(`decoding ${n} frames of vp9, display ${vf.display}`);
+
       vf.vp9s.frames.forEach((f) => {
         dec.processFrame(f.data.slice(0).buffer, (ok: any) => {
           i++;
@@ -528,28 +561,35 @@ export default class Connection {
               return;
             }
             this.draw(dec.frameBuffer);
+            this._frameCount["0"] = (this._frameCount["0"] || 0) + n;
+            this.updateQualityStatus(vf, dec.frameBuffer);
             if (this._pendingSyncFrames > 0) {
               this._pendingSyncFrames -= 1;
               if (this._pendingSyncFrames <= 0) {
                 this.flushPendingSyncPeerInfo();
               }
             }
-            const now = new Date().getTime();
-            var elapsed = now - tm;
-            this._videoTestSpeed[1] += elapsed;
-            this._videoTestSpeed[0] += 1;
-            if (this._videoTestSpeed[0] >= 30) {
-              console.log(
-                "video decoder: " +
-                  parseInt(
-                    "" + this._videoTestSpeed[1] / this._videoTestSpeed[0]
-                  )
-              );
-              this._videoTestSpeed = [0, 0];
-            }
+            this.calcVideoDecoderSpeed(new Date().getTime() - tm);
           }
         });
       });
+    }
+  }
+
+  calcVideoDecoderSpeed(elapsedMs: number) {
+    if (!Number.isFinite(elapsedMs) || elapsedMs < 0) {
+      return;
+    }
+    const elapsed = Math.round(elapsedMs);
+    this._videoTestSpeed[1] += elapsed;
+    this._videoTestSpeed[0] += 1;
+    if (this._videoTestSpeed[0] >= 30) {
+      const avgMs = this._videoTestSpeed[1] / this._videoTestSpeed[0];
+      const avgFps = avgMs > 0 ? (1000 / avgMs) : 0;
+      console.log(
+        `video decoder avg: ${avgMs.toFixed(1)} ms/frame (~${avgFps.toFixed(1)} fps), samples=${this._videoTestSpeed[0]}`
+      );
+      this._videoTestSpeed = [0, 0];
     }
   }
 
@@ -562,6 +602,49 @@ export default class Connection {
     }
     if (!frameWidth || !frameHeight) return true;
     return frameWidth == pending.width && frameHeight == pending.height;
+  }
+
+  updateQualityStatus(vf?: message.VideoFrame, frameBuffer?: any) {
+    const payload: Record<string, string> = {};
+    const codecFormat = vf?.vp9s ? "VP9" : undefined;
+    if (codecFormat && codecFormat !== this._codecFormat) {
+      this._codecFormat = codecFormat;
+      payload.codec_format = codecFormat;
+    }
+    const yuvFormat = frameBuffer?.format?.yuvFormat;
+    const chroma = yuvFormat == 5 ? "4:4:4" : yuvFormat != null ? "4:2:0" : undefined;
+    if (chroma && chroma !== this._chroma) {
+      this._chroma = chroma;
+      payload.chroma = chroma;
+    }
+
+    const now = new Date().getTime();
+    const elapsed = now - this._updateTs;
+    if (elapsed >= 1000) {
+      this._updateTs = now;
+      const recv = this._ws?.getRecvDataCount() || 0;
+      this._ws?.resetRecvDataCount();
+      const speed = `${((8 * recv) / 1024 / elapsed * 1000).toFixed(2)} kb/s`;
+      const fps: { [key: string]: number } = {};
+      for (const key in this._frameCount) {
+        if (Object.prototype.hasOwnProperty.call(this._frameCount, key)) {
+          fps[key] = Math.floor(this._frameCount[key] / (elapsed / 1000));
+        }
+      }
+      this._frameCount = {};
+      const fpsText = Object.keys(fps).length
+        ? Object.entries(fps)
+            .map(([display, value]) => `display ${display}: ${value} fps`)
+            .join(", ")
+        : "no frames";
+      console.log(`[quality] speed=${speed}, ${fpsText}`);
+      payload.speed = speed;
+      payload.fps = JSON.stringify(fps);
+    }
+
+    if (Object.keys(payload).length > 0) {
+      globals.pushEvent("update_quality_status", payload);
+    }
   }
 
   handlePeerInfo(pi: message.PeerInfo) {
@@ -824,6 +907,9 @@ export default class Connection {
       case "privacy-mode":
         option.privacy_mode = v2;
         break;
+      case "show-quality-monitor":
+      case "allow_swap_key":
+        break;
       case "block-input":
         option.block_input = message.OptionMessage_BoolOption.Yes;
         break;
@@ -839,7 +925,7 @@ export default class Connection {
   }
 
   getImageQuality() {
-    return this.getOption("image-quality");
+    return this.getOption("image-quality") || this.getOption("image_quality");
   }
 
   getImageQualityEnum(
@@ -860,11 +946,38 @@ export default class Connection {
 
   setImageQuality(value: string) {
     this.setOption("image-quality", value);
+    this.setOption("image_quality", value);
     const image_quality = this.getImageQualityEnum(value, false);
     if (image_quality == undefined) return;
     const option = message.OptionMessage.fromPartial({ image_quality });
     const misc = message.Misc.fromPartial({ option });
     this._ws?.sendMessage({ misc });
+  }
+
+  setCustomImageQuality(value: number | string) {
+    const parsed = typeof value === "number" ? value : parseInt(String(value), 10);
+    if (Number.isNaN(parsed)) return;
+    const option = message.OptionMessage.fromPartial({
+      custom_image_quality: parsed << 8,
+    });
+    const misc = message.Misc.fromPartial({ option });
+    this._ws?.sendMessage({ misc });
+    this.setOption("custom_image_quality", parsed.toString());
+    this.setOption("image-quality", "custom");
+    this.setOption("image_quality", "custom");
+  }
+
+  setCustomFps(value: number | string, save: boolean = true) {
+    const parsed = typeof value === "number" ? value : parseInt(String(value), 10);
+    if (Number.isNaN(parsed)) return;
+    const option = message.OptionMessage.fromPartial({
+      custom_fps: parsed,
+    });
+    const misc = message.Misc.fromPartial({ option });
+    this._ws?.sendMessage({ misc });
+    if (save) {
+      this.setOption("custom-fps", parsed.toString());
+    }
   }
 
   loadVideoDecoder() {

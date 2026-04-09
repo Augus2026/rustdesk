@@ -10,6 +10,7 @@ export default class Websock {
   _buf: (rendezvous.RendezvousMessage | message.Message)[];
   _status: any;
   _latency: number;
+  _recvDataCount: number;
   _secretKey: [Uint8Array, number, number] | undefined;
   _uri: string;
   _isRendezvous: boolean;
@@ -28,11 +29,20 @@ export default class Websock {
     this._websocket.onmessage = this._recv_message.bind(this);
     this._websocket.binaryType = "arraybuffer";
     this._latency = new Date().getTime();
+    this._recvDataCount = 0;
     this._isRendezvous = isRendezvous;
   }
 
   latency(): number {
     return this._latency;
+  }
+
+  getRecvDataCount(): number {
+    return this._recvDataCount;
+  }
+
+  resetRecvDataCount() {
+    this._recvDataCount = 0;
   }
 
   setSecretKey(key: Uint8Array) {
@@ -166,6 +176,7 @@ export default class Websock {
 
   _recv_message(e: any) {
     if (e.data instanceof window.ArrayBuffer) {
+      this._recvDataCount += e.data.byteLength || 0;
       let bytes = new Uint8Array(e.data);
       const k = this._secretKey;
       if (k) {

@@ -744,13 +744,11 @@ window.setByName = (name, value) => {
       curConn?.setImageQuality(value?.value || value);
       break;
     case 'custom_image_quality':
-      setSessionOption('custom_image_quality', String(value));
+      curConn?.setCustomImageQuality(value);
       break;
     case 'custom-fps':
-      setSessionOption('custom-fps', String(value));
-      if (!Number.isNaN(parseInt(value, 10))) {
-        sendMisc({ full_speed_fps: parseInt(value, 10) });
-      }
+      value = typeof value === 'string' ? safeJsonParse(value, { fps: value }) : value;
+      curConn?.setCustomFps(value?.fps ?? value, true);
       break;
     case 'lock_screen':
       curConn?.lockScreen();
@@ -1094,6 +1092,10 @@ function _getByName(name, arg) {
       return curConn?.getOption(arg) ?? '';
     case 'image_quality':
       return curConn?.getImageQuality() || '';
+    case 'custom_image_quality':
+      return curConn?.getOption('custom_image_quality') ?? getUserDefaultOption('custom_image_quality');
+    case 'custom-fps':
+      return curConn?.getOption('custom-fps') ?? getUserDefaultOption('custom-fps');
     case 'translate':
       arg = JSON.parse(arg);
       return translate(arg.locale, arg.text);
