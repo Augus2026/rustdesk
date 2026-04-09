@@ -1236,19 +1236,23 @@ class ImageModel with ChangeNotifier {
   clearImage() => _image = null;
 
   bool _webDecodingRgba = false;
-  final List<Uint8List> _webRgbaList = List.empty(growable: true);
-  webOnRgba(int display, Uint8List rgba) async {
+  final List<Map<String, dynamic>> _webRgbaList = List.empty(growable: true);
+  webOnRgba(int display, Uint8List rgba, int width, int height) async {
     // deep copy needed, otherwise "instantiateCodec failed: TypeError: Cannot perform Construct on a detached ArrayBuffer"
-    _webRgbaList.add(Uint8List.fromList(rgba));
+    _webRgbaList.add({
+      'rgba': Uint8List.fromList(rgba),
+      'width': width,
+      'height': height,
+    });
     if (_webDecodingRgba) {
       return;
     }
     _webDecodingRgba = true;
     try {
       while (_webRgbaList.isNotEmpty) {
-        final rgba2 = _webRgbaList.last;
+        final frame = _webRgbaList.last;
         _webRgbaList.clear();
-        await decodeAndUpdate(display, rgba2);
+        await decodeAndUpdate(display, frame['rgba'], frame['width'], frame['height']);
       }
     } catch (e) {
       debugPrint('onRgba error: $e');
@@ -1256,22 +1260,24 @@ class ImageModel with ChangeNotifier {
     _webDecodingRgba = false;
   }
 
-  onRgba(int display, Uint8List rgba) async {
+  onRgba(int display, Uint8List rgba, [int? width, int? height]) async {
     try {
-      await decodeAndUpdate(display, rgba);
+      await decodeAndUpdate(display, rgba, width, height);
     } catch (e) {
       debugPrint('onRgba error: $e');
     }
     platformFFI.nextRgba(sessionId, display);
   }
 
-  decodeAndUpdate(int display, Uint8List rgba) async {
+  decodeAndUpdate(int display, Uint8List rgba, [int? width, int? height]) async {
     final pid = parent.target?.id;
     final rect = parent.target?.ffiModel.pi.getDisplayRect(display);
+    final frameWidth = width ?? rect?.width.toInt() ?? 0;
+    final frameHeight = height ?? rect?.height.toInt() ?? 0;
     final image = await img.decodeImageFromPixels(
       rgba,
-      rect?.width.toInt() ?? 0,
-      rect?.height.toInt() ?? 0,
+      frameWidth,
+      frameHeight,
       isWeb | isWindows | isLinux
           ? ui.PixelFormat.rgba8888
           : ui.PixelFormat.bgra8888,
@@ -1281,7 +1287,8 @@ class ImageModel with ChangeNotifier {
   }
 
   update(ui.Image? image) async {
-    if (_image == null && image != null) {
+    final needRefreshLayout = image != null && (_image == null || _image!.width != image.width || _image!.height != image.height);
+    if (needRefreshLayout) {
       if (isDesktop || isWebDesktop) {
         await parent.target?.canvasModel.updateViewStyle();
         await parent.target?.canvasModel.updateScrollStyle();
@@ -2732,9 +2739,9 @@ class FFI {
     }
 
     if (isWeb) {
-      platformFFI.setRgbaCallback((int display, Uint8List data) {
+      platformFFI.setRgbaCallback((int display, Uint8List data, int width, int height) {
         onEvent2UIRgba();
-        imageModel.onRgba(display, data);
+        imageModel.webOnRgba(display, data, width, height);
       });
       this.id = id;
       return;

@@ -64,7 +64,14 @@ self.addEventListener('message', (e) => {
 
 function run() {
   if (currentFrame) {
-    self.postMessage(I420ToARGB(currentFrame));
+    const rgba = I420ToARGB(currentFrame);
+    if (rgba) {
+      self.postMessage({
+        rgba: rgba,
+        width: currentFrame.format.displayWidth,
+        height: currentFrame.format.displayHeight,
+      });
+    }
     currentFrame = undefined;
   }
   setTimeout(run, 1);

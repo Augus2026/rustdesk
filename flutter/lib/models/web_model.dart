@@ -140,10 +140,10 @@ class PlatformFFI {
     };
   }
 
-  void setRgbaCallback(void Function(int, Uint8List) fun) {
-    context["onRgba"] = (int display, Uint8List? rgba) {
+  void setRgbaCallback(void Function(int, Uint8List, int, int) fun) {
+    context["onRgba"] = (int display, Uint8List? rgba, int width, int height) {
       if (rgba != null) {
-        fun(display, rgba);
+        fun(display, rgba, width, height);
       }
     };
   }

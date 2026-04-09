@@ -51,7 +51,7 @@ if (app) {
     localStorage.setItem('key', key.value);
     const func = async () => {
       const conn = globals.newConn();
-      conn.setMsgbox(msgbox);
+      conn.setMsgbox(uiMsgbox);
       conn.setDraw((f) => {
         /*
         if (!(document.getElementById('player').width > 0)) {
@@ -70,7 +70,7 @@ if (app) {
     func();
   }
 
-  function msgbox(type, title, text) {
+  function uiMsgbox(type, title, text) {
     if (!globals.getConn()) return;
     if (type == 'input-password') {
       document.querySelector('div#status').style.display = 'none';

@@ -8,16 +8,55 @@ import { decompress, mapKey, sleep } from "./common";
 
 const PORT = 21116;
 const HOSTS = [
-  "rs-sg.rustdesk.com",
-  "rs-cn.rustdesk.com",
-  "rs-us.rustdesk.com",
+  "dev-id-rd.7x-networks.net",
 ];
 let HOST = localStorage.getItem("rendezvous-server") || HOSTS[0];
 const SCHEMA = "ws://";
 
+function versionToNumber(v: string): number {
+  try {
+    const parts = String(v).split("-");
+    let res = 0;
+    if (parts.length > 0) {
+      let last = 0;
+      for (const piece of parts[0].split(".")) {
+        last = parseInt(piece, 10) || 0;
+        res = res * 1000 + last;
+      }
+      res -= last;
+      res += last * 10;
+    }
+    if (parts.length > 1) {
+      res += parseInt(parts[1], 10) || 0;
+    }
+    return res;
+  } catch (e) {
+    return 0;
+  }
+}
+
 type MsgboxCallback = (type: string, title: string, text: string) => void;
 type DrawCallback = (data: Uint8Array) => void;
 //const cursorCanvas = document.createElement("canvas");
+
+function makeDisplaysMsg(displays: message.DisplayInfo[]): string {
+  const payload = displays.map((display) => {
+    const item: any = {
+      x: display.x,
+      y: display.y,
+      width: display.width,
+      height: display.height,
+      cursor_embedded: display.cursor_embedded ? 1 : 0,
+      scale: Math.floor((display.scale || 0) * 100),
+    };
+    if (display.original_resolution) {
+      item.original_width = display.original_resolution.width;
+      item.original_height = display.original_resolution.height;
+    }
+    return item;
+  });
+  return JSON.stringify(payload);
+}
 
 export default class Connection {
   _msgs: any[];
@@ -33,6 +72,9 @@ export default class Connection {
   _password: Uint8Array | undefined;
   _options: any;
   _videoTestSpeed: number[];
+  _lastChangeDisplay: any;
+  _pendingSyncPeerInfo: message.PeerInfo | undefined;
+  _pendingSyncFrames: number;
   //_cursors: { [name: number]: any };
 
   constructor() {
@@ -41,6 +83,9 @@ export default class Connection {
     this._msgs = [];
     this._id = "";
     this._videoTestSpeed = [0, 0];
+    this._lastChangeDisplay = undefined;
+    this._pendingSyncPeerInfo = undefined;
+    this._pendingSyncFrames = 0;
     //this._cursors = {};
   }
 
@@ -157,7 +202,7 @@ export default class Connection {
 
   async secure(pk: Uint8Array | undefined) {
     if (pk) {
-      const RS_PK = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
+      const RS_PK = "bdWxFz16pJmye4LqaM9LX5o3VrILiVptzdjmfOkyswU=";
       try {
         pk = await globals.verify(pk, localStorage.getItem("key") || RS_PK);
         if (pk) {
@@ -260,6 +305,7 @@ export default class Connection {
             this.msgbox("error", "Login Error", r.error);
           }
         } else if (r.peer_info) {
+          this._firstFrame = false;
           this.handlePeerInfo(r.peer_info);
         }
       } else if (msg?.video_frame) {
@@ -314,6 +360,8 @@ export default class Connection {
         if (!this.handleMisc(msg?.misc)) break;
       } else if (msg?.audio_frame) {
         globals.playAudio(msg?.audio_frame.data);
+      } else if (msg?.peer_info) {
+        this.handleSyncPeerInfo(msg.peer_info);
       }
     }
   }
@@ -337,6 +385,44 @@ export default class Connection {
   refresh() {
     const misc = message.Misc.fromPartial({ refresh_video: true });
     this._ws?.sendMessage({ misc });
+  }
+
+  changeResolution(value: string) {
+    try {
+      const evt = JSON.parse(value);
+      const width = parseInt(evt.width, 10);
+      const height = parseInt(evt.height, 10);
+      const display = parseInt(evt.display, 10) || 0;
+      if (Number.isNaN(width) || Number.isNaN(height)) {
+        return;
+      }
+      const resolution = message.Resolution.fromPartial({ width, height });
+      let misc;
+      if (
+        this._peerInfo?.version &&
+        versionToNumber(this._peerInfo.version) >= versionToNumber("1.2.4")
+      ) {
+        misc = message.Misc.fromPartial({
+          change_display_resolution: message.DisplayResolution.fromPartial({
+            display,
+            resolution,
+          }),
+        });
+      } else {
+        misc = message.Misc.fromPartial({
+          change_resolution: resolution,
+        });
+      }
+      this._ws?.sendMessage({ misc });
+      this._lastChangeDisplay = {
+        display,
+        width,
+        height,
+        time: Date.now(),
+      };
+    } catch (e) {
+      console.error("Failed to change resolution:", e);
+    }
   }
 
   setMsgbox(callback: MsgboxCallback) {
@@ -435,7 +521,19 @@ export default class Connection {
           i++;
           if (i == n) this.sendVideoReceived();
           if (ok && dec.frameBuffer && n == i) {
+            const frameWidth = dec.frameBuffer?.format?.displayWidth || 0;
+            const frameHeight = dec.frameBuffer?.format?.displayHeight || 0;
+            if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
+              console.log(`drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`);
+              return;
+            }
             this.draw(dec.frameBuffer);
+            if (this._pendingSyncFrames > 0) {
+              this._pendingSyncFrames -= 1;
+              if (this._pendingSyncFrames <= 0) {
+                this.flushPendingSyncPeerInfo();
+              }
+            }
             const now = new Date().getTime();
             var elapsed = now - tm;
             this._videoTestSpeed[1] += elapsed;
@@ -453,6 +551,17 @@ export default class Connection {
         });
       });
     }
+  }
+
+  shouldAcceptVideoFrame(frameWidth: number, frameHeight: number) {
+    const pending = this._lastChangeDisplay;
+    if (!pending) return true;
+    if (Date.now() - pending.time > 5000) {
+      this._lastChangeDisplay = undefined;
+      return true;
+    }
+    if (!frameWidth || !frameHeight) return true;
+    return frameWidth == pending.width && frameHeight == pending.height;
   }
 
   handlePeerInfo(pi: message.PeerInfo) {
@@ -479,6 +588,49 @@ export default class Connection {
     } else {
       this.setOption("password", undefined);
     }
+  }
+
+  handleSyncPeerInfo(pi: message.PeerInfo) {
+    if (this._peerInfo) {
+      this._peerInfo.displays = pi.displays;
+      this._peerInfo.platform_additions = pi.platform_additions;
+    } else {
+      this._peerInfo = pi;
+    }
+    const pending = this._lastChangeDisplay;
+    if (pending && this.shouldDelaySyncPeerInfo(pi, pending)) {
+      this._pendingSyncPeerInfo = pi;
+      this._pendingSyncFrames = 2;
+      return;
+    }
+    this.pushSyncPeerInfo(pi);
+  }
+
+  shouldDelaySyncPeerInfo(pi: message.PeerInfo, pending: any) {
+    if (!pending || Date.now() - pending.time > 5000) {
+      this._lastChangeDisplay = undefined;
+      return false;
+    }
+    const display = pi.displays[pending.display];
+    if (!display) return false;
+    return display.width == pending.width && display.height == pending.height;
+  }
+
+  pushSyncPeerInfo(pi: message.PeerInfo) {
+    globals.pushEvent("sync_peer_info", {
+      displays: makeDisplaysMsg(pi.displays),
+    });
+    globals.pushEvent("sync_platform_additions", {
+      platform_additions: pi.platform_additions || "",
+    });
+  }
+
+  flushPendingSyncPeerInfo() {
+    if (!this._pendingSyncPeerInfo) return;
+    this.pushSyncPeerInfo(this._pendingSyncPeerInfo);
+    this._pendingSyncPeerInfo = undefined;
+    this._pendingSyncFrames = 0;
+    this._lastChangeDisplay = undefined;
   }
 
   shouldAutoLogin(): string {
@@ -724,22 +876,6 @@ export default class Connection {
     });
   }
 }
-
-function testDelay() {
-  var nearest = "";
-  HOSTS.forEach((host) => {
-    const now = new Date().getTime();
-    new Websock(getrUriFromRs(host), true).open().then(() => {
-      console.log("latency of " + host + ": " + (new Date().getTime() - now));
-      if (!nearest) {
-        HOST = host;
-        localStorage.setItem("rendezvous-server", host);
-      }
-    });
-  });
-}
-
-testDelay();
 
 function getDefaultUri(isRelay: Boolean = false): string {
   const host = localStorage.getItem("custom-rendezvous-server");

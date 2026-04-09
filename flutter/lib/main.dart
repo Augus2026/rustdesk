@@ -530,17 +530,52 @@ _registerEventHandler() {
 }
 
 Widget keyListenerBuilder(BuildContext context, Widget? child) {
-  return RawKeyboardListener(
-    focusNode: FocusNode(),
-    child: child ?? Container(),
-    onKey: (RawKeyEvent event) {
-      if (event.logicalKey == LogicalKeyboardKey.shiftLeft) {
-        if (event is RawKeyDownEvent) {
-          gFFI.peerTabModel.setShiftDown(true);
-        } else if (event is RawKeyUpEvent) {
-          gFFI.peerTabModel.setShiftDown(false);
-        }
+  return _GlobalKeyListener(child: child ?? Container());
+}
+
+class _GlobalKeyListener extends StatefulWidget {
+  const _GlobalKeyListener({required this.child});
+
+  final Widget child;
+
+  @override
+  State<_GlobalKeyListener> createState() => _GlobalKeyListenerState();
+}
+
+class _GlobalKeyListenerState extends State<_GlobalKeyListener> {
+  final FocusNode _focusNode = FocusNode(debugLabel: 'globalKeyListener');
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted || _focusNode.hasFocus || !_focusNode.canRequestFocus) {
+        return;
       }
-    },
-  );
+      _focusNode.requestFocus();
+    });
+  }
+
+  @override
+  void dispose() {
+    _focusNode.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return RawKeyboardListener(
+      focusNode: _focusNode,
+      child: widget.child,
+      onKey: (RawKeyEvent event) {
+        if (event.logicalKey == LogicalKeyboardKey.shiftLeft) {
+          if (event is RawKeyDownEvent) {
+            gFFI.peerTabModel.setShiftDown(true);
+          } else if (event is RawKeyUpEvent) {
+            gFFI.peerTabModel.setShiftDown(false);
+          }
+        }
+      },
+    );
+  }
 }
