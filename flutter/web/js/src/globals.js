@@ -816,6 +816,7 @@ window.setByName = (name, value) => {
       setCursorStyle(value);
       break;
     case 'enter_or_leave':
+      curConn?.enterOrLeave(boolFromValue(value));
       break;
     case 'fullscreen':
       boolFromValue(value) ? enterFullscreen() : leaveFullscreen();

@@ -12,6 +12,7 @@ const HOSTS = [
 ];
 let HOST = localStorage.getItem("rendezvous-server") || HOSTS[0];
 const SCHEMA = "ws://";
+const INPUT_SOURCE_1 = "Input source 1";
 
 function versionToNumber(v: string): number {
   try {
@@ -80,6 +81,10 @@ export default class Connection {
   _pendingSyncFrames: number;
   _videoQueue: message.VideoFrame[];
   _decodingVideo: boolean;
+  _keyboardListenerStarted: boolean;
+  _hiddenInput: HTMLDivElement | undefined;
+  _onKeyboardEvent: ((evt: KeyboardEvent) => void) | undefined;
+  _onHiddenInput: (() => void) | undefined;
   //_cursors: { [name: number]: any };
 
   constructor() {
@@ -97,6 +102,10 @@ export default class Connection {
     this._pendingSyncFrames = 0;
     this._videoQueue = [];
     this._decodingVideo = false;
+    this._keyboardListenerStarted = false;
+    this._hiddenInput = undefined;
+    this._onKeyboardEvent = undefined;
+    this._onHiddenInput = undefined;
     //this._cursors = {};
   }
 
@@ -394,6 +403,8 @@ export default class Connection {
     clearInterval(this._interval);
     this._ws?.close();
     closeCodecs();
+    this.stopKeyboardListener();
+    this.resetCursorStyle();
   }
 
   refresh() {
@@ -547,8 +558,209 @@ export default class Connection {
     if (!this._firstFrame) {
       this.msgbox("", "", "");
       this._firstFrame = true;
+      this.enableKeyboardListener();
       this.sendVideoReceived();
     }
+  }
+
+  enableKeyboardListener() {
+    const inputSource = localStorage.getItem("input-source") || INPUT_SOURCE_1;
+    if (inputSource === INPUT_SOURCE_1) {
+      this.startKeyboardListener();
+    } else {
+      this.stopKeyboardListener();
+    }
+  }
+
+  resetCursorStyle() {
+    document.body.style.cursor = "";
+    document.documentElement.style.cursor = "";
+    document.querySelectorAll("flutter-view").forEach((el) => {
+      (el as HTMLElement).style.cursor = "";
+    });
+  }
+
+  enterOrLeave(enter: boolean) {
+    if (enter) {
+      this.resetCursorStyle();
+      this.enableKeyboardListener();
+    } else {
+      this.stopKeyboardListener();
+      this.resetCursorStyle();
+    }
+  }
+
+  normalizeKeyboardCode(code: string, key: string) {
+    if (!code) return "";
+    if (code.startsWith("Key") && code.length === 4) {
+      return code.substring(3).toLowerCase();
+    }
+    if (code.startsWith("Digit") && code.length === 6) {
+      return code.substring(5);
+    }
+    if (code.startsWith("Numpad")) {
+      const suffix = code.substring(6);
+      switch (suffix) {
+        case "Decimal":
+          return "KpDecimal";
+        case "Divide":
+          return "KpDivide";
+        case "Multiply":
+          return "KpMultiply";
+        case "Subtract":
+          return "KpMinus";
+        case "Add":
+          return "KpPlus";
+        case "Enter":
+          return "KpReturn";
+        default:
+          return /^[0-9]$/.test(suffix) ? `Kp${suffix}` : code;
+      }
+    }
+    switch (code) {
+      case "ArrowLeft":
+        return "LeftArrow";
+      case "ArrowRight":
+        return "RightArrow";
+      case "ArrowUp":
+        return "UpArrow";
+      case "ArrowDown":
+        return "DownArrow";
+      case "Enter":
+        return "Return";
+      case "Escape":
+        return "Escape";
+      case "Backspace":
+        return "Backspace";
+      case "Tab":
+        return "Tab";
+      case "Space":
+        return "Space";
+      case "Minus":
+        return "Minus";
+      case "Equal":
+        return "Equal";
+      case "BracketLeft":
+        return "LeftBracket";
+      case "BracketRight":
+        return "RightBracket";
+      case "Backslash":
+        return "BackSlash";
+      case "Semicolon":
+        return "SemiColon";
+      case "Quote":
+        return "Quote";
+      case "Backquote":
+        return "BackQuote";
+      case "Comma":
+        return "Comma";
+      case "Period":
+        return "Dot";
+      case "Slash":
+        return "Slash";
+      case "CapsLock":
+        return "CapsLock";
+      case "Delete":
+        return "Delete";
+      case "Insert":
+        return "Insert";
+      case "Home":
+        return "Home";
+      case "End":
+        return "End";
+      case "PageUp":
+        return "PageUp";
+      case "PageDown":
+        return "PageDown";
+      case "ControlLeft":
+      case "ControlRight":
+      case "ShiftLeft":
+      case "ShiftRight":
+      case "AltLeft":
+      case "AltRight":
+      case "MetaLeft":
+      case "MetaRight":
+        return code;
+      default:
+        return key && key.length === 1 ? key.toLowerCase() : code;
+    }
+  }
+
+  focusHiddenInput() {
+    try {
+      this._hiddenInput?.focus();
+    } catch (_) {}
+  }
+
+  startKeyboardListener() {
+    if (this._keyboardListenerStarted) {
+      this.focusHiddenInput();
+      return;
+    }
+    this._onKeyboardEvent = (evt: KeyboardEvent) => {
+      if (evt.target instanceof HTMLInputElement || evt.target instanceof HTMLTextAreaElement) {
+        return;
+      }
+      const name = this.normalizeKeyboardCode(evt.code, evt.key);
+      if (!name) return;
+      evt.preventDefault();
+      this.inputKey(
+        name,
+        evt.type === "keydown",
+        false,
+        evt.altKey,
+        evt.ctrlKey,
+        evt.shiftKey,
+        evt.metaKey
+      );
+      this.focusHiddenInput();
+    };
+    this._onHiddenInput = () => {
+      const value = this._hiddenInput?.textContent || "";
+      if (value) {
+        this.inputString(value);
+        if (this._hiddenInput) {
+          this._hiddenInput.textContent = "";
+        }
+      }
+      this.focusHiddenInput();
+    };
+    document.addEventListener("keydown", this._onKeyboardEvent);
+    document.addEventListener("keyup", this._onKeyboardEvent);
+    const hiddenInput = document.createElement("div");
+    hiddenInput.setAttribute("contenteditable", "true");
+    hiddenInput.setAttribute("aria-hidden", "true");
+    hiddenInput.style.position = "absolute";
+    hiddenInput.style.left = "-9999px";
+    hiddenInput.style.top = "0";
+    hiddenInput.style.width = "1px";
+    hiddenInput.style.height = "1px";
+    hiddenInput.style.opacity = "0";
+    hiddenInput.addEventListener("input", this._onHiddenInput);
+    hiddenInput.addEventListener("compositionend", this._onHiddenInput);
+    document.body.appendChild(hiddenInput);
+    this._hiddenInput = hiddenInput;
+    this._keyboardListenerStarted = true;
+    this.focusHiddenInput();
+  }
+
+  stopKeyboardListener() {
+    if (!this._keyboardListenerStarted) {
+      return;
+    }
+    if (this._onKeyboardEvent) {
+      document.removeEventListener("keydown", this._onKeyboardEvent);
+      document.removeEventListener("keyup", this._onKeyboardEvent);
+    }
+    if (this._hiddenInput && this._onHiddenInput) {
+      this._hiddenInput.removeEventListener("input", this._onHiddenInput);
+      this._hiddenInput.removeEventListener("compositionend", this._onHiddenInput);
+    }
+    this._hiddenInput?.remove();
+    this._hiddenInput = undefined;
+    this._onKeyboardEvent = undefined;
+    this._onHiddenInput = undefined;
+    this._keyboardListenerStarted = false;
   }
 
   async processVideoQueue() {
