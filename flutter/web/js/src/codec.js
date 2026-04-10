@@ -91,65 +91,6 @@ class WebCodecsDecoder {
     this.lastTimestamp = 0;
   }
 
-  buildI420Frame(frame, buffer, layouts) {
-    const width = frame.codedWidth || frame.displayWidth || 0;
-    const height = frame.codedHeight || frame.displayHeight || 0;
-    const visibleRect = frame.visibleRect;
-    const cropLeft = visibleRect?.x || 0;
-    const cropTop = visibleRect?.y || 0;
-    const cropWidth = visibleRect?.width || width;
-    const cropHeight = visibleRect?.height || height;
-    const displayWidth = frame.displayWidth || cropWidth || width;
-    const displayHeight = frame.displayHeight || cropHeight || height;
-    const chromaWidth = Math.ceil(width / 2);
-    const chromaHeight = Math.ceil(height / 2);
-    const [yLayout, uLayout, vLayout] = layouts;
-
-    if (!yLayout || !uLayout || !vLayout) {
-      throw new Error("Unexpected I420 plane layout");
-    }
-
-    const bytes = new Uint8Array(buffer);
-    const slicePlane = (layout, rows) => {
-      const offset = layout.offset || 0;
-      const stride = layout.stride || 0;
-      return {
-        bytes: bytes.subarray(offset, offset + stride * rows),
-        stride,
-      };
-    };
-
-    return {
-      format: {
-        width,
-        height,
-        chromaWidth,
-        chromaHeight,
-        cropLeft,
-        cropTop,
-        cropWidth,
-        cropHeight,
-        displayWidth,
-        displayHeight,
-      },
-      y: slicePlane(yLayout, height),
-      u: slicePlane(uLayout, chromaHeight),
-      v: slicePlane(vLayout, chromaHeight),
-      width,
-      height,
-      displayWidth,
-      displayHeight,
-      yuvFormat: "I420",
-    };
-  }
-
-  async copyFrameAsI420(frame) {
-    const allocationSize = frame.allocationSize({ format: "I420" });
-    const buffer = new ArrayBuffer(allocationSize);
-    const layouts = await frame.copyTo(new Uint8Array(buffer), { format: "I420" });
-    return this.buildI420Frame(frame, buffer, layouts);
-  }
-
   async copyFrameAsRgba(frame) {
     const width = frame.displayWidth || frame.codedWidth || 0;
     const height = frame.displayHeight || frame.codedHeight || 0;
@@ -159,9 +100,6 @@ class WebCodecsDecoder {
       rgba,
       width,
       height,
-      displayWidth: width,
-      displayHeight: height,
-      yuvFormat: undefined,
     };
   }
 
@@ -225,13 +163,7 @@ class WebCodecsDecoder {
           return;
         }
         try {
-          let decoded;
-          try {
-            decoded = await this.copyFrameAsI420(frame);
-          } catch (i420Error) {
-            console.warn("WebCodecs I420 copy failed, fallback to RGBA", i420Error);
-            decoded = await this.copyFrameAsRgba(frame);
-          }
+          const decoded = await this.copyFrameAsRgba(frame);
           pending.resolve({ data: decoded });
         } catch (err) {
           pending.reject(err);
@@ -299,23 +231,23 @@ function codecToNumber(codec) {
 }
 
 function buildRgbaFrame(decoded) {
-  if (decoded?.format && decoded?.y && decoded?.u && decoded?.v) {
-    return decoded;
-  }
-  const width = decoded.width || decoded.displayWidth || 0;
-  const height = decoded.height || decoded.displayHeight || 0;
-  const displayWidth = decoded.displayWidth || width;
-  const displayHeight = decoded.displayHeight || height;
+  const width = decoded.width ?? decoded.displayWidth ?? 0;
+  const height = decoded.height ?? decoded.displayHeight ?? 0;
   const rgba = decoded.rgba instanceof Uint8Array
     ? decoded.rgba
     : new Uint8Array(decoded.data || new ArrayBuffer(0));
+
+  const expectedLength = width * height * 4;
+  if (width > 0 && height > 0 && rgba.length !== expectedLength) {
+    console.warn(
+      `Unexpected RGBA size: got=${rgba.length}, expected=${expectedLength}, frame=${width}x${height}`
+    );
+  }
+
   return {
     rgba,
     width,
     height,
-    displayWidth,
-    displayHeight,
-    yuvFormat: decoded.yuvFormat,
   };
 }
 
@@ -353,24 +285,31 @@ export async function loadCodec(codec_type) {
   }
 }
 
-export async function decodeVideoFrame(codec, data, key = false, pts = 0) {
+export async function decodeVideoFrame(codecFormat, data, key = false, pts = 0) {
   if (webCodecs) {
     try {
-      const decoded = await webCodecs.decode(codec, data, key, pts);
+      const decoded = await webCodecs.decode(codecFormat, data, key, pts);
       return { data: buildRgbaFrame(decoded.data) };
     } catch (e) {
-      console.warn(`WebCodecs decode failed for ${codec}, fallback to FFmpeg`, e);
+      console.warn(`WebCodecs decode failed for ${codecFormat}`, e);
+    }
+  }
+  
+  if(ffmpeg) {
+    try {
+      const codecNumber = codecToNumber(codecFormat);
+      if (codecNumber < 0) {
+        return Promise.reject(`Unsupported FFmpeg codec: ${codecFormat}`);
+      }
+      const decoded = await ffmpeg.decode(codecNumber, data, key, pts);
+      return { data: buildRgbaFrame(decoded.data) };
+    } catch (e) {
+      console.warn(`FFmpeg decode failed for ${codecFormat}`, e);
+      return Promise.reject(e);
     }
   }
 
-  if(ffmpeg) {
-    const codecNumber = codecToNumber(codec);
-    if (!ffmpeg || codecNumber < 0) {
-      return Promise.reject("Decoder is not initialized");
-    }
-    const decoded = await ffmpeg.decode(codecNumber, data);
-    return { data: buildRgbaFrame(decoded.data) };
-  }
+  return Promise.reject("No video decoder backend is initialized");
 }
 
 export function closeCodecs() {

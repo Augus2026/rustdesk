@@ -603,42 +603,30 @@ export default class Connection {
           frame.pts
         );
         const decodedData = decoded?.data;
-        const frameWidth =
-          decodedData?.displayWidth ||
-          decodedData?.width ||
-          decodedData?.format?.displayWidth ||
-          0;
-        const frameHeight =
-          decodedData?.displayHeight ||
-          decodedData?.height ||
-          decodedData?.format?.displayHeight ||
-          0;
-        const hasYuv = !!(decodedData?.y && decodedData?.u && decodedData?.v);
-        const hasRgba = !!decodedData?.rgba;
+        const frameWidth = decodedData?.width || 0;
+        const frameHeight = decodedData?.height || 0;
         console.log(
-          `handleOneVideoFrame decode: codec=${codecFormat}, display=${vf.display}, index=${index + 1}/${n}, key=${!!frame.key}, pts=${frame.pts}, elapsed=${Date.now() - decodeStartAt} ms, frame=${frameWidth}x${frameHeight}, yuv=${hasYuv}, rgba=${hasRgba}`
+          `handleOneVideoFrame decode: codec=${codecFormat}, display=${vf.display}, index=${index + 1}/${n}, key=${!!frame.key}, pts=${frame.pts}, elapsed=${Date.now() - decodeStartAt} ms, frame=${frameWidth}x${frameHeight}`
         );
-        if (decodedData && index === n - 1) {
-          if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
-            console.log(
-              `drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`
-            );
-            continue;
-          }
-          const drawStartAt = Date.now();
-          this.draw(decodedData);
+        if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
           console.log(
-            `handleOneVideoFrame draw: codec=${codecFormat}, display=${vf.display}, frame=${frameWidth}x${frameHeight}, elapsed=${Date.now() - drawStartAt} ms`
+            `drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`
           );
-          this.updateQualityStatus(vf, decodedData);
-          if (this._pendingSyncFrames > 0) {
-            this._pendingSyncFrames -= 1;
-            if (this._pendingSyncFrames <= 0) {
-              this.flushPendingSyncPeerInfo();
-            }
-          }
-          this.calcVideoDecoderSpeed(Date.now() - handleStartAt);
+          continue;
         }
+        const drawStartAt = Date.now();
+        this.draw(decodedData);
+        console.log(
+          `handleOneVideoFrame draw: codec=${codecFormat}, display=${vf.display}, frame=${frameWidth}x${frameHeight}, elapsed=${Date.now() - drawStartAt} ms`
+        );
+        this.updateQualityStatus(vf, decodedData);
+        if (this._pendingSyncFrames > 0) {
+          this._pendingSyncFrames -= 1;
+          if (this._pendingSyncFrames <= 0) {
+            this.flushPendingSyncPeerInfo();
+          }
+        }
+        this.calcVideoDecoderSpeed(Date.now() - handleStartAt);
       }
       console.log(
         `handleOneVideoFrame total: codec=${codecFormat}, display=${vf.display}, frames=${n}, elapsed=${Date.now() - handleStartAt} ms`

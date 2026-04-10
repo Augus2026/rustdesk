@@ -54,119 +54,21 @@ export function pushEvent(name, payload) {
   onGlobalEvent(JSON.stringify(payload));
 }
 
-let yuvWorker;
-let yuvCanvas;
-let gl;
-let pixels;
-let flipPixels;
-let oldSize;
-let canvas;
-let lastFrameWidth = 0;
-let lastFrameHeight = 0;
-function resetWebGlRenderer(width, height) {
-  console.log(`resetWebGlRenderer: ${lastFrameWidth}x${lastFrameHeight} -> ${width}x${height}`);
-  canvas = document.createElement('canvas');
-  yuvCanvas = YUVCanvas.attach(canvas, { webGL: true });
-  gl = canvas.getContext("webgl");
-  pixels = undefined;
-  flipPixels = undefined;
-  oldSize = undefined;
-  lastFrameWidth = width || 0;
-  lastFrameHeight = height || 0;
-  if (gl && width > 0 && height > 0) {
-    canvas.width = width;
-    canvas.height = height;
-    gl.viewport(0, 0, width, height);
-    gl.clearColor(0, 0, 0, 1);
-    gl.clear(gl.COLOR_BUFFER_BIT);
-  }
-}
-if (YUVCanvas.WebGLFrameSink.isAvailable()) {
-  resetWebGlRenderer(0, 0);
-} else {
-  yuvWorker = new Worker("./yuv.js");
-}
 let testSpeed = [0, 0];
 
 export function draw(frame) {
-  if (frame?.rgba) {
-    const tm0 = new Date().getTime();
-    onRgba(0, frame.rgba, frame.width, frame.height);
-
-    const totalElapsed = new Date().getTime() - tm0;
-    testSpeed[1] += totalElapsed;
-    testSpeed[0] += 1;
-    if (testSpeed[0] > 30) {
-      console.log("draw video frame speed: " + parseInt("" + testSpeed[1] / testSpeed[0]));
-      testSpeed = [0, 0];
-    }
+  if (!frame?.rgba) {
     return;
   }
-  if (yuvWorker) {
-    // frame's (y/u/v).bytes already detached, can not transferrable any more.
-    yuvWorker.postMessage(frame);
-  } else {
-    const tm0 = new Date().getTime();
-    const frameWidth = frame?.format?.displayWidth || 0;
-    const frameHeight = frame?.format?.displayHeight || 0;
-    if (
-      frameWidth > 0 &&
-      frameHeight > 0 &&
-      (frameWidth !== lastFrameWidth || frameHeight !== lastFrameHeight)
-    ) {
-      resetWebGlRenderer(frameWidth, frameHeight);
-    }
-    const drawFrameStart = new Date().getTime();
-    yuvCanvas.drawFrame(frame);
-    const drawFrameElapsed = new Date().getTime() - drawFrameStart;
-    var width = canvas.width;
-    var height = canvas.height;
-    var size = width * height * 4;
-    if (size != oldSize) {
-      pixels = new Uint8Array(size);
-      flipPixels = new Uint8Array(size);
-      oldSize = size;
-    }
-    const readPixelsStart = new Date().getTime();
-    gl.readPixels(0, 0, width, height, gl.RGBA, gl.UNSIGNED_BYTE, pixels);
-    const readPixelsElapsed = new Date().getTime() - readPixelsStart;
-    const flipPixelsStart = new Date().getTime();
-    const row = width * 4;
-    const end = (height - 1) * row;
-    for (let i = 0; i < size; i += row) {
-      flipPixels.set(pixels.subarray(i, i + row), end - i);
-    }
-    const flipPixelsElapsed = new Date().getTime() - flipPixelsStart;
-    const onRgbaStart = new Date().getTime();
-    onRgba(0, flipPixels);
-    const onRgbaElapsed = new Date().getTime() - onRgbaStart;
-    const totalElapsed = new Date().getTime() - tm0;
-    testSpeed[1] += totalElapsed;
-    testSpeed[0] += 1;
-    if (testSpeed[0] > 30) {
-      console.log('gl: ' + parseInt('' + testSpeed[1] / testSpeed[0]));
-      testSpeed = [0, 0];
-    }
-    console.log(
-      `draw breakdown: total=${totalElapsed} ms, drawFrame=${drawFrameElapsed} ms, readPixels=${readPixelsElapsed} ms, flipPixels=${flipPixelsElapsed} ms, onRgba=${onRgbaElapsed} ms, frame=${width}x${height}`
-    );
+  const tm0 = Date.now();
+  onRgba(0, frame.rgba, frame.width, frame.height);
+  const totalElapsed = Date.now() - tm0;
+  testSpeed[1] += totalElapsed;
+  testSpeed[0] += 1;
+  if (testSpeed[0] > 30) {
+    console.log("draw video frame speed: " + parseInt("" + testSpeed[1] / testSpeed[0]));
+    testSpeed = [0, 0];
   }
-  /*
-  var testCanvas = document.getElementById("test-yuv-decoder-canvas");
-  if (testCanvas && currentFrame) {
-    var ctx = testCanvas.getContext("2d");
-    testCanvas.width = frame.format.displayWidth;
-    testCanvas.height = frame.format.displayHeight;
-    var img = ctx.createImageData(testCanvas.width, testCanvas.height);
-    img.data.set(currentFrame);
-    ctx.putImageData(img, 0, 0);
-  }
-  */
-}
-
-export function sendOffCanvas(c) {
-  let canvas = c.transferControlToOffscreen();
-  yuvWorker.postMessage({ canvas }, [canvas]);
 }
 
 export function setConn(conn) {
@@ -1222,11 +1124,6 @@ export function playAudio(packet) {
 window.init = async () => {
   await _sodium.ready;
   sodium = _sodium;
-  if (yuvWorker) {
-    yuvWorker.onmessage = (e) => {
-      onRgba(0, e.data.rgba, e.data.width, e.data.height);
-    }
-  }
   opusWorker.onmessage = (e) => {
     pcmPlayer.feed(e.data);
   }
