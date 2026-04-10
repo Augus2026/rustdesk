@@ -83,15 +83,86 @@ export class FFmpegWorkerDecoder {
   }
 }
 
-let ffmpeg = null;
-let webCodecs = null;
-
 class WebCodecsDecoder {
   constructor() {
     this.decoder = null;
     this.codec = "";
     this.pending = [];
     this.lastTimestamp = 0;
+  }
+
+  buildI420Frame(frame, buffer, layouts) {
+    const width = frame.codedWidth || frame.displayWidth || 0;
+    const height = frame.codedHeight || frame.displayHeight || 0;
+    const visibleRect = frame.visibleRect;
+    const cropLeft = visibleRect?.x || 0;
+    const cropTop = visibleRect?.y || 0;
+    const cropWidth = visibleRect?.width || width;
+    const cropHeight = visibleRect?.height || height;
+    const displayWidth = frame.displayWidth || cropWidth || width;
+    const displayHeight = frame.displayHeight || cropHeight || height;
+    const chromaWidth = Math.ceil(width / 2);
+    const chromaHeight = Math.ceil(height / 2);
+    const [yLayout, uLayout, vLayout] = layouts;
+
+    if (!yLayout || !uLayout || !vLayout) {
+      throw new Error("Unexpected I420 plane layout");
+    }
+
+    const bytes = new Uint8Array(buffer);
+    const slicePlane = (layout, rows) => {
+      const offset = layout.offset || 0;
+      const stride = layout.stride || 0;
+      return {
+        bytes: bytes.subarray(offset, offset + stride * rows),
+        stride,
+      };
+    };
+
+    return {
+      format: {
+        width,
+        height,
+        chromaWidth,
+        chromaHeight,
+        cropLeft,
+        cropTop,
+        cropWidth,
+        cropHeight,
+        displayWidth,
+        displayHeight,
+      },
+      y: slicePlane(yLayout, height),
+      u: slicePlane(uLayout, chromaHeight),
+      v: slicePlane(vLayout, chromaHeight),
+      width,
+      height,
+      displayWidth,
+      displayHeight,
+      yuvFormat: "I420",
+    };
+  }
+
+  async copyFrameAsI420(frame) {
+    const allocationSize = frame.allocationSize({ format: "I420" });
+    const buffer = new ArrayBuffer(allocationSize);
+    const layouts = await frame.copyTo(new Uint8Array(buffer), { format: "I420" });
+    return this.buildI420Frame(frame, buffer, layouts);
+  }
+
+  async copyFrameAsRgba(frame) {
+    const width = frame.displayWidth || frame.codedWidth || 0;
+    const height = frame.displayHeight || frame.codedHeight || 0;
+    const rgba = new Uint8Array(width * height * 4);
+    await frame.copyTo(rgba, { format: "RGBA" });
+    return {
+      rgba,
+      width,
+      height,
+      displayWidth: width,
+      displayHeight: height,
+      yuvFormat: undefined,
+    };
   }
 
   static isAvailable() {
@@ -147,36 +218,28 @@ class WebCodecsDecoder {
     }
     this.codec = codecString;
     this.decoder = new VideoDecoder({
-      output: (frame) => {
+      output: async (frame) => {
         const pending = this.pending.shift();
         if (!pending) {
           frame.close();
           return;
         }
-        const width = frame.displayWidth || frame.codedWidth || 0;
-        const height = frame.displayHeight || frame.codedHeight || 0;
-        const rgba = new Uint8Array(width * height * 4);
-        frame
-          .copyTo(rgba, { format: "RGBA" })
-          .then(() => {
+        try {
+          let decoded;
+          try {
+            decoded = await this.copyFrameAsI420(frame);
+          } catch (i420Error) {
+            console.warn("WebCodecs I420 copy failed, fallback to RGBA", i420Error);
+            decoded = await this.copyFrameAsRgba(frame);
+          }
+          pending.resolve({ data: decoded });
+        } catch (err) {
+          pending.reject(err);
+        } finally {
+          try {
             frame.close();
-            pending.resolve({
-              data: {
-                rgba,
-                width,
-                height,
-                displayWidth: width,
-                displayHeight: height,
-                yuvFormat: undefined,
-              },
-            });
-          })
-          .catch((err) => {
-            try {
-              frame.close();
-            } catch (_) {}
-            pending.reject(err);
-          });
+          } catch (_) {}
+        }
       },
       error: (err) => {
         const pending = this.pending.shift();
@@ -236,6 +299,9 @@ function codecToNumber(codec) {
 }
 
 function buildRgbaFrame(decoded) {
+  if (decoded?.format && decoded?.y && decoded?.u && decoded?.v) {
+    return decoded;
+  }
   const width = decoded.width || decoded.displayWidth || 0;
   const height = decoded.height || decoded.displayHeight || 0;
   const displayWidth = decoded.displayWidth || width;
@@ -253,22 +319,37 @@ function buildRgbaFrame(decoded) {
   };
 }
 
-export async function loadFFmpeg() {
-  try {
-    if (WebCodecsDecoder.isAvailable()) {
-      webCodecs = new WebCodecsDecoder();
-      console.log("WebCodecs available");
-    } else {
+let webCodecs = null;
+let ffmpeg = null;
+
+export async function loadCodec(codec_type) {
+  if (codec_type === "webcodecs") {
+    try {
+      if (WebCodecsDecoder.isAvailable()) {
+        webCodecs = new WebCodecsDecoder();
+        console.log("WebCodecs available");
+      } else {
+        webCodecs = null;
+        console.log("WebCodecs not available");
+      }
+      return true;
+    } catch (e) {
+      console.log("Failed to load WebCodecs", e);
       webCodecs = null;
-      console.log("WebCodecs not available");
+      return false;
     }
-    ffmpeg = new FFmpegWorkerDecoder();
-    await ffmpeg.load();
-    return true;
-  } catch (e) {
-    console.log("Failed to load FFmpeg", e);
-    ffmpeg = null;
-    return false;
+  }
+
+  if (codec_type === "ffmpeg") {
+    try {
+      ffmpeg = new FFmpegWorkerDecoder();
+      await ffmpeg.load();
+      return true;
+    } catch (e) {
+      console.log("Failed to load FFmpeg", e);
+      ffmpeg = null;
+      return false;
+    }
   }
 }
 
@@ -281,19 +362,23 @@ export async function decodeVideoFrame(codec, data, key = false, pts = 0) {
       console.warn(`WebCodecs decode failed for ${codec}, fallback to FFmpeg`, e);
     }
   }
-  const codecNumber = codecToNumber(codec);
-  if (!ffmpeg || codecNumber < 0) {
-    return Promise.reject("Decoder is not initialized");
+
+  if(ffmpeg) {
+    const codecNumber = codecToNumber(codec);
+    if (!ffmpeg || codecNumber < 0) {
+      return Promise.reject("Decoder is not initialized");
+    }
+    const decoded = await ffmpeg.decode(codecNumber, data);
+    return { data: buildRgbaFrame(decoded.data) };
   }
-  const decoded = await ffmpeg.decode(codecNumber, data);
-  return { data: buildRgbaFrame(decoded.data) };
 }
 
-export function closeFFmpeg() {
+export function closeCodecs() {
   if (webCodecs) {
     webCodecs.close();
     webCodecs = null;
   }
+
   if (ffmpeg) {
     ffmpeg.close();
     ffmpeg = null;
