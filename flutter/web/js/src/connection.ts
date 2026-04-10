@@ -547,6 +547,7 @@ export default class Connection {
     if (!this._firstFrame) {
       this.msgbox("", "", "");
       this._firstFrame = true;
+      this.sendVideoReceived();
     }
   }
 
@@ -586,53 +587,59 @@ export default class Connection {
       console.log(`codec ${codecFormat} has no encoded frames`);
       return;
     }
+    
     const n = encodedFrames.frames.length;
     this._frameCount[String(vf.display)] = (this._frameCount[String(vf.display)] || 0) + n;
-    console.log(
-      `handleOneVideoFrame start: codec=${codecFormat}, display=${vf.display}, frames=${n}`
-    );
+    
     this.sendVideoReceived();
+
     try {
       for (let index = 0; index < n; index++) {
         const frame = encodedFrames.frames[index];
         const decodeStartAt = Date.now();
-        const decoded: any = await decodeVideoFrame(
+        
+        decodeVideoFrame(
           codecFormat,
           frame.data.slice(0).buffer,
           frame.key,
           frame.pts
-        );
-        const decodedData = decoded?.data;
-        const frameWidth = decodedData?.width || 0;
-        const frameHeight = decodedData?.height || 0;
-        console.log(
-          `handleOneVideoFrame decode: codec=${codecFormat}, display=${vf.display}, index=${index + 1}/${n}, key=${!!frame.key}, pts=${frame.pts}, elapsed=${Date.now() - decodeStartAt} ms, frame=${frameWidth}x${frameHeight}`
-        );
-        if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
-          console.log(
-            `drop frame during resolution switch: frame=${frameWidth}x${frameHeight}, target=${this._lastChangeDisplay?.width}x${this._lastChangeDisplay?.height}`
-          );
-          continue;
-        }
-        const drawStartAt = Date.now();
-        this.draw(decodedData);
-        console.log(
-          `handleOneVideoFrame draw: codec=${codecFormat}, display=${vf.display}, frame=${frameWidth}x${frameHeight}, elapsed=${Date.now() - drawStartAt} ms`
-        );
-        this.updateQualityStatus(vf, decodedData);
-        if (this._pendingSyncFrames > 0) {
-          this._pendingSyncFrames -= 1;
-          if (this._pendingSyncFrames <= 0) {
-            this.flushPendingSyncPeerInfo();
+        ).then((decoded: any) => {
+          const decodeElapsed = Date.now() - decodeStartAt;
+          const decodedData = decoded?.data;
+          const frameWidth = decodedData?.width || 0;
+          const frameHeight = decodedData?.height || 0;
+
+          if (!this.shouldAcceptVideoFrame(frameWidth, frameHeight)) {
+            return;
           }
-        }
-        this.calcVideoDecoderSpeed(Date.now() - handleStartAt);
+
+          const drawStartAt = Date.now();
+          this.draw(decodedData);
+          const drawElapsed = Date.now() - drawStartAt;
+          
+          this.updateQualityStatus(vf, decodedData);
+          
+          if (this._pendingSyncFrames > 0) {
+            this._pendingSyncFrames -= 1;
+            if (this._pendingSyncFrames <= 0) {
+              this.flushPendingSyncPeerInfo();
+            }
+          }
+
+          const totalElapsed = Date.now() - handleStartAt;
+          this.calcVideoDecoderSpeed(totalElapsed);
+          
+          if (totalElapsed >= 40) {
+            console.log(
+              `video frame: codec=${codecFormat}, fps_reported=${Object.values(this._frameCount)[0]}, decode=${decodeElapsed} ms, draw=${drawElapsed} ms, total=${totalElapsed} ms`
+            );
+          }
+        }).catch(e => {
+          console.error("decode promise failed", e);
+        });
       }
-      console.log(
-        `handleOneVideoFrame total: codec=${codecFormat}, display=${vf.display}, frames=${n}, elapsed=${Date.now() - handleStartAt} ms`
-      );
     } catch (e: any) {
-      console.error("decode error:", e, e?.message, e?.stack);
+      console.error("handleOneVideoFrame outer error:", e);
     }
   }
 
@@ -1048,13 +1055,18 @@ export default class Connection {
     );
   }
 
-  async loadVideoDecoder(codec_type = "ffmpeg") {
+  async loadVideoDecoder(codec_type = "webcodecs") {
     closeCodecs();
+    const codecOrder = codec_type === "ffmpeg"
+      ? ["ffmpeg", "webcodecs"]
+      : ["webcodecs", "ffmpeg"];
 
-    const codecOk = await loadCodec(codec_type);
-    if (codecOk) {
-      console.log(`Using ${codec_type} for video decoding`);
-      return;
+    for (const decoder of codecOrder) {
+      const codecOk = await loadCodec(decoder);
+      if (codecOk) {
+        console.log(`Using ${decoder} for video decoding`);
+        return;
+      }
     }
 
     console.warn("No video decoder available, video will not be displayed");

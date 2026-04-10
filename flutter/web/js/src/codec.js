@@ -44,7 +44,29 @@ export class FFmpegWorkerDecoder {
     await this.send({ type: "LOAD", data: { coreURL, wasmURL } });
   }
 
-  async decode(codec, data) {
+  codecToNumber(codec) {
+    switch (codec) {
+      case "VP9":
+        return 1;
+      case "H264":
+        return 2;
+      case "H265":
+        return 3;
+      case "VP8":
+        return 4;
+      case "AV1":
+        return 5;
+      default:
+        return -1;
+    }
+  }
+
+  async decode(codecFormat, data, key, pts) {
+    const codec = this.codecToNumber(codecFormat);
+    if (codec < 0) {
+      return Promise.reject(`Unsupported FFmpeg codec: ${codecFormat}`);
+    }
+
     const transferables = [data];
     let reusableBuffer = null;
     if (this.arrayBufferPool.length > 0) {
@@ -87,20 +109,24 @@ class WebCodecsDecoder {
   constructor() {
     this.decoder = null;
     this.codec = "";
-    this.pending = [];
-    this.lastTimestamp = 0;
+    this.codecConfigCache = new Map();
+    this.pending = new Map();
+    this.lastTimestamp = -1;
+    this.rgbaBuffers = [];
+    this.rgbaBufferIndex = 0;
   }
 
-  async copyFrameAsRgba(frame) {
-    const width = frame.displayWidth || frame.codedWidth || 0;
-    const height = frame.displayHeight || frame.codedHeight || 0;
-    const rgba = new Uint8Array(width * height * 4);
-    await frame.copyTo(rgba, { format: "RGBA" });
-    return {
-      rgba,
-      width,
-      height,
-    };
+  getReusableRgbaView(width, height) {
+    const size = width * height * 4;
+    const poolSize = 8;
+    const index = this.rgbaBufferIndex;
+    this.rgbaBufferIndex = (this.rgbaBufferIndex + 1) % poolSize;
+    let buffer = this.rgbaBuffers[index];
+    if (!buffer || buffer.byteLength !== size) {
+      buffer = new ArrayBuffer(size);
+      this.rgbaBuffers[index] = buffer;
+    }
+    return new Uint8Array(buffer);
   }
 
   static isAvailable() {
@@ -125,13 +151,38 @@ class WebCodecsDecoder {
   }
 
   close() {
+    this.pending.forEach(p => p.reject(new Error("WebCodecs decoder closed")));
+    this.pending.clear();
     try {
       this.decoder?.close?.();
     } catch (_) {}
     this.decoder = null;
     this.codec = "";
-    this.pending = [];
-    this.lastTimestamp = 0;
+    this.lastTimestamp = -1;
+    this.rgbaBuffers = [];
+    this.rgbaBufferIndex = 0;
+  }
+
+  async getCodecConfig(codec, codecString) {
+    if (this.codecConfigCache.has(codecString)) {
+      return this.codecConfigCache.get(codecString);
+    }
+    const supported = await VideoDecoder.isConfigSupported({
+      codec: codecString,
+      hardwareAcceleration: "prefer-hardware",
+      optimizeForLatency: true,
+      latencyMode: "realtime",
+    });
+    if (!supported?.supported) {
+      throw new Error(`WebCodecs codec not supported: ${codecString}`);
+    }
+    const config = supported.config || {
+      codec: codecString,
+      hardwareAcceleration: "prefer-hardware",
+      optimizeForLatency: true,
+    };
+    this.codecConfigCache.set(codecString, config);
+    return config;
   }
 
   async ensureDecoder(codec) {
@@ -145,88 +196,65 @@ class WebCodecsDecoder {
     if (this.decoder && this.codec === codecString) {
       return codecString;
     }
+    const config = await this.getCodecConfig(codec, codecString);
     this.close();
-    const supported = await VideoDecoder.isConfigSupported({
-      codec: codecString,
-      hardwareAcceleration: "prefer-hardware",
-      optimizeForLatency: true,
-    });
-    if (!supported?.supported) {
-      throw new Error(`WebCodecs codec not supported: ${codecString}`);
-    }
     this.codec = codecString;
     this.decoder = new VideoDecoder({
-      output: async (frame) => {
-        const pending = this.pending.shift();
+      output: (frame) => {
+        const timestamp = frame.timestamp;
+        const pending = this.pending.get(timestamp);
         if (!pending) {
           frame.close();
           return;
         }
-        try {
-          const decoded = await this.copyFrameAsRgba(frame);
-          pending.resolve({ data: decoded });
-        } catch (err) {
+        this.pending.delete(timestamp);
+
+        const width = frame.displayWidth || frame.codedWidth || 0;
+        const height = frame.displayHeight || frame.codedHeight || 0;
+        const rgba = this.getReusableRgbaView(width, height);
+        
+        frame.copyTo(rgba, { format: "RGBA" }).then(() => {
+          pending.resolve({ data: { rgba, width, height } });
+        }).catch(err => {
           pending.reject(err);
-        } finally {
-          try {
-            frame.close();
-          } catch (_) {}
-        }
+        }).finally(() => {
+          frame.close();
+        });
       },
       error: (err) => {
-        const pending = this.pending.shift();
-        if (pending) {
-          pending.reject(err);
-        }
+        console.error("WebCodecs error:", err);
+        this.pending.forEach(p => p.reject(err));
+        this.pending.clear();
       },
     });
-    this.decoder.configure({
-      codec: codecString,
-      hardwareAcceleration: "prefer-hardware",
-      optimizeForLatency: true,
-    });
+    this.decoder.configure(config);
     return codecString;
   }
 
-  async decode(codec, data, key = false, pts = 0) {
+  async decode(codec, data, key, pts) {
     await this.ensureDecoder(codec);
-    const chunkData = new Uint8Array(data);
-    let timestamp = Number.isFinite(pts) ? Number(pts) : 0;
+    
+    let timestamp = (Number.isFinite(pts) && pts > 0) ? pts : (this.lastTimestamp + 1);
     if (timestamp <= this.lastTimestamp) {
-      timestamp = this.lastTimestamp + 33333;
+        timestamp = this.lastTimestamp + 1;
     }
     this.lastTimestamp = timestamp;
+
+    const chunkData = new Uint8Array(data);
     return new Promise((resolve, reject) => {
-      this.pending.push({ resolve, reject });
+      this.pending.set(timestamp, { resolve, reject });
       try {
         const chunk = new EncodedVideoChunk({
-          type: key ? "key" : this.pending.length === 1 ? "key" : "delta",
+          type: key ? "key" : "delta",
           timestamp,
           data: chunkData,
         });
         this.decoder.decode(chunk);
       } catch (err) {
-        this.pending.pop();
+        this.pending.delete(timestamp);
         reject(err);
       }
     });
-  }
-}
-
-function codecToNumber(codec) {
-  switch (codec) {
-    case "VP9":
-      return 1;
-    case "H264":
-      return 2;
-    case "H265":
-      return 3;
-    case "VP8":
-      return 4;
-    case "AV1":
-      return 5;
-    default:
-      return -1;
   }
 }
 
@@ -285,7 +313,7 @@ export async function loadCodec(codec_type) {
   }
 }
 
-export async function decodeVideoFrame(codecFormat, data, key = false, pts = 0) {
+export async function decodeVideoFrame(codecFormat, data, key, pts) {
   if (webCodecs) {
     try {
       const decoded = await webCodecs.decode(codecFormat, data, key, pts);
@@ -297,11 +325,7 @@ export async function decodeVideoFrame(codecFormat, data, key = false, pts = 0) 
   
   if(ffmpeg) {
     try {
-      const codecNumber = codecToNumber(codecFormat);
-      if (codecNumber < 0) {
-        return Promise.reject(`Unsupported FFmpeg codec: ${codecFormat}`);
-      }
-      const decoded = await ffmpeg.decode(codecNumber, data, key, pts);
+      const decoded = await ffmpeg.decode(codecFormat, data, key, pts);
       return { data: buildRgbaFrame(decoded.data) };
     } catch (e) {
       console.warn(`FFmpeg decode failed for ${codecFormat}`, e);
